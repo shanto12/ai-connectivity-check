@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Push-to-Talk Dictation (Windows) — Ctrl+A hold, continuous chunks
+-----------------------------------------------------------------
+- Hold Ctrl+A → start & keep listening; transcribes in rolling chunks (default 4s).
+- Release Ctrl or A → stop & flush.
+- Beeps on start/stop. Pastes text into currently focused app (clipboard preserved).
+- Uses faster-whisper (CTranslate2) for fast CPU inference; GPU auto-used if available.
+- Auto-installs all deps in user mode (no admin).
+
+Hotkey handling via `keyboard` with suppression so Ctrl+A won't trigger Select All.
+
+Tested: Windows 10/11, Python 3.10–3.12
+"""
+
+import sys, os, time, threading, queue, subprocess, importlib
+from contextlib import contextmanager
+
+# --------------------------- Config ---------------------------
+MODEL_NAME    = os.environ.get("WHISPER_MODEL", "base")    # e.g. tiny, base, small
+LANGUAGE      = os.environ.get("WHISPER_LANG", "en")       # None for auto
+BEAM_SIZE     = int(os.environ.get("WHISPER_BEAM", "1"))   # 1=greedy (fast)
+COMPUTE_TYPE  = os.environ.get("WHISPER_COMPUTE", "int8")  # int8 | int8_float16 | float16 | float32
+SAMPLE_RATE   = 16000
+CHANNELS      = 1
+CHUNK_SECONDS = float(os.environ.get("CHUNK_SECONDS", "4.0"))  # how often to cut & transcribe while holding
+MIN_CHUNK_SEC = 0.8  # ignore very tiny chunks
+MIC_DEVICE_NAME = os.environ.get("MIC_DEVICE_NAME", None)      # exact device name or None for default
+# --------------------------------------------------------------
+
+
+# ----------- Minimal installer (user-mode, no admin) ----------
+PIP_PKGS = [
+    "faster-whisper>=1.0.3",
+    "sounddevice>=0.4.6",
+    "numpy>=1.24",
+    "keyboard>=0.13.5",
+    "pyperclip>=1.8.2",
+]
+
+def ensure_packages():
+    py = sys.executable
+    for spec in PIP_PKGS:
+        pkg = spec.split("==")[0].split(">=")[0]
+        try:
+            importlib.import_module(pkg.replace("-", "_"))
+        except Exception:
+            print(f"[setup] Installing: {spec}")
+            subprocess.check_call([py, "-m", "pip", "install", "--user", spec, "--no-warn-script-location"])
+
+ensure_packages()
+
+import numpy as np
+import sounddevice as sd
+import keyboard  # global hotkeys w/ suppression
+import pyperclip
+
+try:
+    from faster_whisper import WhisperModel
+except Exception as e:
+    print("[fatal] faster-whisper not importable. Ensure your mirror has it.")
+    raise
+
+# Windows beep
+try:
+    import winsound
+    def beep_start(): winsound.Beep(1000, 120)
+    def beep_stop():  winsound.Beep(700, 120)
+    def beep_error(): winsound.Beep(300, 250)
+except Exception:
+    def beep_start(): pass
+    def beep_stop(): pass
+    def beep_error(): pass
+
+
+# ----------------- Clipboard safe paste -----------------------
+@contextmanager
+def preserve_clipboard():
+    try:
+        old = pyperclip.paste()
+    except Exception:
+        old = None
+    try:
+        yield
+    finally:
+        if old is not None:
+            try: pyperclip.copy(old)
+            except Exception: pass
+
+def paste_text(text: str):
+    # Prefer clipboard+Ctrl+V for IME safety; fall back to keyboard.write if needed.
+    try:
+        with preserve_clipboard():
+            pyperclip.copy(text)
+            time.sleep(0.05)
+            keyboard.send("ctrl+v")
+    except Exception:
+        # Fallback: type it (may be slower and less reliable for some IMEs)
+        keyboard.write(text, delay=0)
+
+
+# ----------------- Audio capture & chunking -------------------
+class Recorder:
+    def __init__(self, samplerate=SAMPLE_RATE, channels=CHANNELS, device_name=MIC_DEVICE_NAME):
+        self.samplerate = samplerate
+        self.channels = channels
+        self.device_name = device_name
+        self._stream = None
+        self._buf_lock = threading.Lock()
+        self._frames = []  # list of ndarray(float32)
+        self._listening = False
+
+    def _callback(self, indata, frames, time_info, status):
+        if status:
+            # print(f"[audio] status: {status}")
+            pass
+        if not self._listening:
+            return
+        with self._buf_lock:
+            self._frames.append(indata.copy())
+
+    def _resolve_device(self):
+        if not self.device_name:
+            return None
+        try:
+            for i, d in enumerate(sd.query_devices()):
+                if d.get("name") == self.device_name and d.get("max_input_channels", 0) > 0:
+                    return i
+        except Exception:
+            return None
+        return None
+
+    def start(self):
+        if self._listening:
+            return
+        device = self._resolve_device()
+        self._frames = []
+        self._stream = sd.InputStream(
+            device=device,
+            channels=self.channels,
+            samplerate=self.samplerate,
+            dtype="float32",
+            callback=self._callback,
+            blocksize=0
+        )
+        self._stream.start()
+        self._listening = True
+
+    def stop(self):
+        if not self._listening:
+            return np.zeros((0, self.channels), dtype=np.float32)
+        self._listening = False
+        try:
+            self._stream.stop()
+            self._stream.close()
+        except Exception:
+            pass
+        self._stream = None
+        with self._buf_lock:
+            data = np.concatenate(self._frames, axis=0) if self._frames else np.zeros((0, self.channels), dtype=np.float32)
+            self._frames = []
+        return data
+
+    def cut_chunk(self):
+        """Return current buffered audio and clear it (for rolling chunks)."""
+        with self._buf_lock:
+            if not self._frames:
+                return np.zeros((0, self.channels), dtype=np.float32)
+            data = np.concatenate(self._frames, axis=0)
+            self._frames = []
+        return data
+
+
+# ----------------- Transcriber (faster-whisper) ---------------
+class Transcriber:
+    def __init__(self, model_name=MODEL_NAME, compute_type=COMPUTE_TYPE, language=LANGUAGE, beam_size=BEAM_SIZE):
+        print(f"[whisper] Loading model='{model_name}', compute_type='{compute_type}' ... (first run may download)")
+        self.model = WhisperModel(model_name, device="auto", compute_type=compute_type)
+        self.language = language
+        self.beam_size = beam_size
+
+    def transcribe(self, audio_f32: np.ndarray) -> str:
+        try:
+            if audio_f32.ndim == 2 and audio_f32.shape[1] > 1:
+                audio_f32 = np.mean(audio_f32, axis=1)
+            elif audio_f32.ndim == 2 and audio_f32.shape[1] == 1:
+                audio_f32 = audio_f32[:, 0]
+            # Expect float32 mono 16k
+            segments, info = self.model.transcribe(
+                audio_f32,
+                language=self.language,
+                beam_size=self.beam_size,
+                vad_filter=False,
+                without_timestamps=True
+            )
+            out = []
+            for seg in segments:
+                out.append(seg.text)
+            return " ".join(out).strip()
+        except Exception as e:
+            print(f"[asr] ERROR in transcribe: {e}")
+            beep_error()
+            return ""
+
+
+# ----------------- Controller (Ctrl+A hold) -------------------
+class Controller:
+    def __init__(self, rec: Recorder, asr: Transcriber):
+        self.rec = rec
+        self.asr = asr
+        self.listening = False
+        self.work_q = queue.Queue()
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
+        self.chunker_thread = None
+        self._stop_chunker = threading.Event()
+
+    def _worker(self):
+        while True:
+            item = self.work_q.get()
+            if item is None: break
+            audio = item
+            seconds = audio.shape[0] / SAMPLE_RATE if audio.size else 0.0
+            if seconds < MIN_CHUNK_SEC:
+                # skip tiny chunks
+                continue
+            print(f"[asr] Transcribing chunk: {seconds:.2f}s ...")
+            text = self.asr.transcribe(audio)
+            if text:
+                print(f"[asr] → {text}")
+                try:
+                    paste_text(text)
+                except Exception as e:
+                    print(f"[paste] ERROR: {e}")
+                    beep_error()
+
+    def _chunker_loop(self):
+        # runs while listening; periodically cut & enqueue audio
+        while not self._stop_chunker.is_set():
+            time.sleep(max(0.2, CHUNK_SECONDS))
+            try:
+                audio = self.rec.cut_chunk()
+                if audio.size:
+                    self.work_q.put(audio)
+            except Exception as e:
+                print(f"[chunker] ERROR: {e}")
+                beep_error()
+
+    def start(self):
+        if self.listening:
+            return
+        try:
+            self.rec.start()
+            self.listening = True
+            self._stop_chunker.clear()
+            self.chunker_thread = threading.Thread(target=self._chunker_loop, daemon=True)
+            self.chunker_thread.start()
+            print("[ptt] 🎙️ Listening… (hold Ctrl+A; continuous chunks)")
+            beep_start()
+        except Exception as e:
+            print(f"[ptt] ERROR starting mic: {e}")
+            beep_error()
+
+    def stop(self):
+        if not self.listening:
+            return
+        try:
+            self._stop_chunker.set()
+            if self.chunker_thread and self.chunker_thread.is_alive():
+                self.chunker_thread.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            # final flush
+            audio = self.rec.stop()
+            if audio.size:
+                self.work_q.put(audio)
+        except Exception as e:
+            print(f"[ptt] ERROR stopping mic: {e}")
+        self.listening = False
+        beep_stop()
+        print("[ptt] ⏹️ Stopped.")
+
+    def run(self):
+        print("============================================================")
+        print("Push-to-Talk Dictation — Whisper (faster-whisper backend)")
+        print("Engine: faster-whisper | Model:", MODEL_NAME, "| Lang:", LANGUAGE or "auto")
+        print("Hotkey: Hold Ctrl+A to start; release to stop (continuous chunks)")
+        print("============================================================")
+        # Suppress 'a' to avoid Ctrl+A select-all while we handle the chord
+        try:
+            keyboard.block_key('a')
+        except Exception:
+            pass
+
+        pressing = False
+        try:
+            # Use a simple poller; reliable and keeps suppression.
+            while True:
+                pressed = keyboard.is_pressed('ctrl') and keyboard.is_pressed('a')
+                if pressed and not pressing:
+                    pressing = True
+                    self.start()
+                elif not pressed and pressing:
+                    pressing = False
+                    self.stop()
+                time.sleep(0.02)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if self.listening:
+                self.stop()
+            self.work_q.put(None)
+
+
+def print_devices_hint():
+    try:
+        inputs = [d for d in sd.query_devices() if d.get("max_input_channels", 0) > 0]
+        if inputs:
+            print("\n[audio] Input devices:")
+            for d in inputs:
+                print(f"  - {d.get('name')} (max_in={d.get('max_input_channels')})")
+            print("[audio] Set MIC_DEVICE_NAME env var to an exact device name if needed.\n")
+    except Exception as e:
+        print(f"[audio] Could not list devices: {e}")
+
+
+def main():
+    try:
+        sd.check_input_settings(samplerate=SAMPLE_RATE, channels=CHANNELS)
+    except Exception as e:
+        print(f"[audio] Input settings check failed: {e}")
+        print_devices_hint()
+
+    rec = Recorder(samplerate=SAMPLE_RATE, channels=CHANNELS, device_name=MIC_DEVICE_NAME)
+    asr = Transcriber(model_name=MODEL_NAME, compute_type=COMPUTE_TYPE, language=LANGUAGE, beam_size=BEAM_SIZE)
+    ctl = Controller(rec, asr)
+    ctl.run()
+
+
+if __name__ == "__main__":
+    try:
+        if os.name != "nt":
+            print("[warn] Optimized for Windows; may still work elsewhere.")
+        main()
+    except Exception as e:
+        print(f"[fatal] {e}")
+        beep_error()
+        time.sleep(0.5)
